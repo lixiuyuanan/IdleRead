@@ -36,24 +36,22 @@ MAX_KEEP = 12          # 最多保留几个，太多会拖慢 App 里的测速
 MIN_SPEED = 12 * 1024  # 低于这个速度的不要，留着只会拖后腿
 
 # 候选镜像（"": 直连 GitHub）。想加新的直接往这里加。
-# 2026-10-28 实测：前四个可用且支持 Range；后面的留着当备胎，测速不达标会被 MIN_SPEED 筛掉。
+# 2026-12-24 实测：除直连外前五个稳定可用，任意偏移 Range 分块多轮全过；
+# 后面的留着当备胎，测速不达标会被 MIN_SPEED 筛掉。
 CANDIDATES = [
     "",
-    "https://gh-proxy.org/",
-    "https://gh.ddlc.top/",
-    "https://ghproxy.cxkpro.top/",
-    "https://gh-proxy.com/",
-    "https://ghproxy.net/",
-    "https://ghps.cc/",
-    "https://gitproxy.click/",
-    "https://ghfast.top/",
-    "https://gh.llkk.cc/",
-    "https://github.moeyy.xyz/",
-    "https://hub.gitmirror.com/",
-    "https://cf.ghproxy.cc/",
-    "https://gh.xxooo.cf/",
-    "https://gh-proxy.net/",
-    "https://mirror.ghproxy.com/",
+    "https://g.blfrp.cn/",
+    "https://ghproxy.monkeyray.net/",
+    "https://ghgo.de5.net/",
+    "https://ghproxy.imciel.com/",
+    "https://github.tbap.top/",
+    "https://rapidgit.jjda.de5.net/",
+    "https://ghm.078465.xyz/",
+    "https://ghproxy.felicity.land/",
+    "https://cdn.akaere.online/",
+    "https://free.cn.eu.org/",
+    "https://github.ednovas.xyz/",
+    "https://gitproxy.127731.xyz/",
 ]
 
 

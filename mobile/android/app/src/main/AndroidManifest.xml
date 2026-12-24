@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ldleread.app"
-    android:versionCode="47"
-    android:versionName="1.7.3.2">
+    android:versionCode="82"
+    android:versionName="1.9.8.2">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
 
@@ -20,6 +20,11 @@
         android:maxSdkVersion="28" />
     <!-- 应用内下载完自动拉起安装器；不装这个权限，1.6.4 的自动安装只能退化成打开设置页 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- AI 生成期间用前台保活服务 + 唤醒锁,避免息屏/切后台被系统冻结或回收 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="true"
@@ -32,7 +37,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|density"
+            android:configChanges="keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode"
             android:exported="true"
             android:launchMode="singleTop"
             android:screenOrientation="portrait"
@@ -62,6 +67,11 @@
             android:name=".WebPageActivity"
             android:exported="false"
             android:configChanges="keyboardHidden|orientation|screenSize" />
+
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- 把下载好的 APK 以 content:// 交给系统安装器（Android 7+ 不许用 file://） -->
         <provider

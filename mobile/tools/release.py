@@ -210,13 +210,14 @@ def check_remote(version):
     return tag
 
 
-def publish(tag, asset, notes):
+def publish(tag, asset, notes, prerelease=False):
     print("\n== 上传 ==")
     args = ["release", "create", tag, asset,
             "-R", REPO,
             "--title", "IdleRead-" + tag.lstrip("v"),
-            "--notes", notes or "本次更新",
-            "--latest"]
+            "--notes", notes or "本次更新"]
+    # 预发布不能带 --latest,否则正式版通道会把它当成最新正式版。
+    args.append("--prerelease" if prerelease else "--latest")
     proc = gh(args, check=False)
     if proc.returncode != 0:
         fail("gh release create 失败:\n" + (proc.stderr or proc.stdout).strip())
@@ -225,15 +226,16 @@ def publish(tag, asset, notes):
     return url
 
 
-def verify_remote(tag, asset_name, size, digest):
+def verify_remote(tag, asset_name, size, digest, prerelease=False):
     print("\n== 回读校验 ==")
     raw = gh(["release", "view", tag, "-R", REPO, "--json",
               "tagName,name,isDraft,isPrerelease,assets"]).stdout
     data = json.loads(raw)
     if data["tagName"] != tag:
         fail("tag 对不上: " + data["tagName"])
-    if data["isDraft"] or data["isPrerelease"]:
-        fail("release 不是正式发布状态")
+    if data["isDraft"] or data["isPrerelease"] != bool(prerelease):
+        fail("release 状态不对: draft=%s prerelease=%s"
+             % (data["isDraft"], data["isPrerelease"]))
     assets = data.get("assets") or []
     if len(assets) != 1:
         fail("资产数量异常: %d" % len(assets))
@@ -247,7 +249,26 @@ def verify_remote(tag, asset_name, size, digest):
         fail("资产哈希对不上: %s vs %s" % (remote_digest, digest))
     ok("tag %s / 资产 %s / %.2f MB / sha256 一致"
        % (tag, a["name"], size / 1048576.0))
-    ok("latest 已指向该版本")
+    if prerelease:
+        ok("已标记为预发布,latest 不动")
+    else:
+        ok("latest 已指向该版本")
+
+
+def promote(tag):
+    """把已存在的预发布转成正式版,并确认 latest 指向它。"""
+    print("\n== 转正 %s ==" % tag)
+    gh(["release", "edit", tag, "-R", REPO, "--prerelease=false", "--latest"])
+    raw = gh(["release", "view", tag, "-R", REPO, "--json",
+              "tagName,isDraft,isPrerelease"]).stdout
+    data = json.loads(raw or "{}")
+    if data.get("isDraft") or data.get("isPrerelease"):
+        fail("%s 还不是正式发布状态" % tag)
+    latest = gh(["api", "repos/%s/releases/latest" % REPO,
+                 "--jq", ".tag_name"]).stdout.strip()
+    if latest != tag:
+        fail("latest 指向 %s,不是 %s" % (latest or "(空)", tag))
+    ok("%s 已转正,latest 指向它" % tag)
 
 
 def main():
@@ -256,7 +277,15 @@ def main():
     ap.add_argument("--build", action="store_true", help="先构建 APK")
     ap.add_argument("--notes", default="", help="发布说明")
     ap.add_argument("--notes-file", default="", help="从文件读发布说明")
+    ap.add_argument("--prerelease", action="store_true",
+                    help="发预发布(测试版):不带 --latest")
+    ap.add_argument("--promote", default="", metavar="TAG",
+                    help="把已存在的预发布转正,如 --promote v1.7.5")
     args = ap.parse_args()
+
+    if args.promote:
+        promote(args.promote)
+        return
 
     print("== 版本号一致性 ==")
     version, code = check_version_triple()
@@ -278,12 +307,13 @@ def main():
 
     if args.dry_run:
         print("\n[dry-run] 校验全部通过,未上传。")
-        print("将发布: %s / %s / %.2f MB" % (tag, os.path.basename(asset),
-                                            size / 1048576.0))
+        print("将发布: %s / %s / %.2f MB%s" % (tag, os.path.basename(asset),
+                                            size / 1048576.0,
+                                            "(预发布,不打 latest)" if args.prerelease else ""))
         return
 
-    url = publish(tag, asset, notes)
-    verify_remote(tag, "IdleRead-%s.apk" % version, size, digest)
+    url = publish(tag, asset, notes, args.prerelease)
+    verify_remote(tag, "IdleRead-%s.apk" % version, size, digest, args.prerelease)
     print("\n发布完成: " + (url or ("https://github.com/%s/releases/tag/%s"
                                     % (REPO, tag))))
 

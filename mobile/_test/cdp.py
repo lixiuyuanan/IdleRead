@@ -20,8 +20,32 @@ SHOTS = os.path.join(HERE, "shots")
 PORT = int(os.environ.get("IDLEREAD_CDP_PORT") or 9222)
 
 
+def seed_local_state():
+    """新 profile 首次启动 Chrome 会探测系统空密码,在 Windows 上每次产生一条 4625。
+    启动前写入 Chromium 自己的缓存键,让这次探测直接跳过。"""
+    os.makedirs(PROFILE, exist_ok=True)
+    path = os.path.join(PROFILE, "Local State")
+    data = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+    pm = data.get("password_manager")
+    if not isinstance(pm, dict):
+        pm = {}
+    pm["os_password_blank"] = False
+    pm["os_password_last_changed"] = "9223372036854775807"
+    data["password_manager"] = pm
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+
+
 class CDP:
     def __init__(self):
+        seed_local_state()
         log = os.environ.get("CDP_LOG")
         err = open(log, "w") if log else subprocess.DEVNULL
         self.proc = subprocess.Popen([

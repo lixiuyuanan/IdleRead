@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="theme-color" content="#f7f7f4">
+<meta name="theme-color" content="#ffffff">
 <title>闲读</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="app.css">
@@ -19,8 +19,10 @@
   <header id="topbar" class="topbar">
     <button id="backBtn" class="icon-btn hidden" aria-label="返回"></button>
     <div class="top-title" id="topTitle">阅读</div>
+    <div class="top-meta hidden" id="topMeta"></div>
     <button id="ttsBtn" class="icon-btn hidden" aria-label="朗读"></button>
     <button id="favBtn" class="icon-btn hidden" aria-label="收藏"></button>
+    <button id="aiBtn" class="icon-btn text ai hidden" aria-label="AI 生成文章">AI</button>
     <button id="actionBtn" class="icon-btn hidden" aria-label="操作"></button>
   </header>
 
@@ -31,17 +33,23 @@
   <!-- 接着读:阅读列表页展开成卡片,其他页缩成右侧窄条;可上下拖 -->
   <div id="contPill" class="cont-pill hidden"></div>
 
+  <!-- 回到顶部:只在正文页出现,滚过一屏才淡入 -->
+  <button id="topBtn" class="top-btn hidden" type="button" aria-label="回到顶部"></button>
+
+  <!-- 后台任务浮条:AI 生成/翻译隐藏加载界面后出现,点它回到进度或结果 -->
+  <button id="bgPill" class="bg-pill hidden" type="button"></button>
+
   <nav id="tabbar" class="tabbar"></nav>
 </div>
 
-<input type="file" id="bookFile" accept=".txt,text/plain" hidden>
+<input type="file" id="bookFile" accept=".txt,.epub,text/plain,application/epub+zip" hidden>
 <div id="backdrop" class="backdrop hidden"></div>
 <section id="sheet" class="sheet hidden" aria-modal="true"></section>
 <div id="pop" class="pop hidden" role="menu">
   <div id="popBody"></div>
-  <div class="sel-hd" data-hd="l"></div>
-  <div class="sel-hd" data-hd="r"></div>
 </div>
+<div class="sel-hd" data-hd="l"></div>
+<div class="sel-hd" data-hd="r"></div>
 <div id="toast" class="toast"></div>
 
 <script src="app.js"></script>

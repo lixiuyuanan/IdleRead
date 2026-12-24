@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.app.PendingIntent;
+import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -57,6 +58,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -65,22 +67,29 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public class MainActivity extends Activity {
     private static final String APP_HOST = "app.local";
     private static final String AI_URL = "https://api.deepseek.com/chat/completions";
-    private static final String TC_URL = "https://transmart.qq.com/api/imt";
+    // 免费翻译走 Bing 网页版自带的匿名接口：先取一次页面里的凭证和 Cookie，再逐段提交。
+    private static final String BING_PAGE = "https://cn.bing.com/translator?from=en&to=zh-Hans";
+    private static final String BING_URL = "https://cn.bing.com/ttranslatev3";
+    private static final String MM_URL = "https://open.maimemo.com/open/api/v1";
     // 免 Key 的公开词典接口:只要 ec(简明)两本词典,响应 1.3KB 左右。
     private static final String YD_URL = "https://dict.youdao.com/jsonapi_s";
     private static final String YD_DICTS = "{\"count\":99,\"dicts\":[[\"ec\",\"simple\"]]}";
     // 更新检查:用户只上传 APK 和说明,不传源码,没有 version.json 可读,只能走 Release 接口。
     // JS 的 app.js 常量区也有一份,仓库改名两边都要改。
     private static final String GH_API = "https://api.github.com/repos/lixiuyuanan/IdleRead/releases/latest";
+    private static final String GH_LIST_API = "https://api.github.com/repos/lixiuyuanan/IdleRead/releases?per_page=30";
     private static final String GH_LATEST = "https://github.com/lixiuyuanan/IdleRead/releases/latest";
     private static final String GH_RELEASES = "https://github.com/lixiuyuanan/IdleRead/releases";
-    private static final String GH_MIRROR = "https://gh-proxy.com/";
+    // API 兜底镜像：2026-12-24 实测这批里有它能代理 GitHub API。
+    private static final String GH_MIRROR = "https://ghproxy.monkeyray.net/";
     // 远端维护的镜像清单，App 里点「同步镜像源」就来拉这个（走现有镜像，任何一条能通就行）。
     private static final String MIRROR_LIST_URL =
             "https://github.com/lixiuyuanan/IdleRead/releases/download/mirrors/mirrors.json";
@@ -97,10 +106,19 @@ public class MainActivity extends Activity {
     private static final int LIGHT_BG = Color.rgb(246, 246, 242);
     private static final int DARK_BG = Color.rgb(19, 21, 25);
     private static final int FILE_REQUEST = 1001;
+    // 权限回调和 Activity 回调是两个独立通道，1002 可以同时用于写权限与用户词典导入。
     private static final int WRITE_PERMISSION_REQUEST = 1002;
+    private static final int USER_DICT_REQUEST = 1002;
+    private static final long USER_DICT_MAX_BYTES = 300L * 1024 * 1024;
 
     private WebView webView;
     private ExecutorService network;
+    // AI 请求单独用线程池:分析与分组、多篇文章可以真正并发,不再挤在单线程网络队列里。
+    private ExecutorService aiPool;
+    private volatile boolean keepAliveActive = false;
+    private boolean activityPaused = false;
+    private boolean notifyPermAsked = false;
+    private volatile boolean pageDark = false;   // 页面自己算出的明暗(手动覆盖优先于系统)
     private ValueCallback<Uri[]> fileCallback;
     private String pendingSaveName;
     private String pendingSaveText;
@@ -138,13 +156,45 @@ public class MainActivity extends Activity {
     private volatile boolean ttsPackPolling = false;
     private BroadcastReceiver ttsPackReceiver;
     private BroadcastReceiver ttsInstallReceiver;
+    // 完整词典 ECDICT：安装/查询/删除都交给 DictStore，zip 先落 cache。
+    private DictStore dictStore;
+    // 第三本大词库：同一套 DictStore，三字母分片，独立目录与下载缓存。
+    private DictStore dictBigStore;
+    // 用户自备词典：MDX 单文件 / StarDict 三件套 zip，目录与应用私有文件同区。
+    private UserDictStore userDictStore;
+    private String dictRawUrl = "";
+    private String dictSha = "";
+    private String[] dictMirrors = null;
+    private boolean dictPaused = false;
+    private String dictBigRawUrl = "";
+    private String dictBigSha = "";
+    private String[] dictBigMirrors = null;
+    private boolean dictBigPaused = false;
     private final ConcurrentHashMap<String, byte[]> importFiles =
             new ConcurrentHashMap<String, byte[]>();
+    // Bing 匿名翻译的页面凭证，缓存 20 分钟；401 时强制重取一次。
+    private final Object bingLock = new Object();
+    private volatile String bingKey = "";
+    private volatile String bingToken = "";
+    private volatile String bingIG = "";
+    private volatile String bingIID = "";
+    private volatile String bingCookie = "";
+    private volatile long bingAt = 0L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         network = Executors.newSingleThreadExecutor();
+        aiPool = Executors.newFixedThreadPool(4);
+        File dictExt = getExternalFilesDir(null);
+        dictStore = new DictStore(dictExt == null ? new File(getFilesDir(), "dict")
+                                                  : new File(dictExt, "dict"), getCacheDir());
+        dictBigStore = new DictStore(dictExt == null ? new File(getFilesDir(), "dict-big")
+                                                     : new File(dictExt, "dict-big"),
+                                     getCacheDir(), 3, "ecdict-big-shards.zip");
+        File userExt = getExternalFilesDir(null);
+        userDictStore = new UserDictStore(userExt == null
+                ? new File(getFilesDir(), "userdict") : new File(userExt, "userdict"));
 
         webView = new WebView(this);
         setContentView(webView);
@@ -181,7 +231,8 @@ public class MainActivity extends Activity {
         restoreApkDownload();
         registerTtsReceivers();
 
-        applySystemBarTheme(isNightMode());
+        pageDark = isNightMode();
+        applySystemBarTheme(pageDark);
         webView.loadUrl("https://" + APP_HOST + "/index.html");
         handleViewIntent(getIntent());
         if (getIntent() != null) pendingRoute = getIntent().getStringExtra("open");
@@ -196,6 +247,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onResume() {
+        activityPaused = false;
         if (webView != null) webView.onResume();
         super.onResume();
         if (ttsNeedsRefresh) {
@@ -229,9 +281,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        activityPaused = true;
         if (tts != null) tts.stop();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (webView != null) webView.onPause();
+        // AI 生成期间不暂停 WebView,切到后台/息屏后页面脚本和回调继续跑。
+        if (webView != null && !keepAliveActive) webView.onPause();
         super.onPause();
     }
 
@@ -255,11 +309,18 @@ public class MainActivity extends Activity {
             tts.shutdown();
             tts = null;
         }
+        if (userDictStore != null) {
+            userDictStore.close();
+            userDictStore = null;
+        }
         if (webView != null) {
             webView.removeJavascriptInterface("Android");
             webView.destroy();
             webView = null;
         }
+        keepAliveActive = false;
+        try { stopService(new Intent(this, KeepAliveService.class)); } catch (Exception ignored) { }
+        if (aiPool != null) aiPool.shutdownNow();
         if (network != null) network.shutdownNow();
         importFiles.clear();
         super.onDestroy();
@@ -285,6 +346,27 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == USER_DICT_REQUEST) {
+            Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+            if (uri == null) {
+                notifyUserDictCallback("__userDictImportResult",
+                        "{\"ok\":false,\"cancel\":true}");
+                return;
+            }
+            final Uri picked = uri;
+            if (network == null) {
+                notifyUserDictCallback("__userDictImportResult",
+                        "{\"ok\":false,\"error\":\"openfail\"}");
+                return;
+            }
+            network.execute(new Runnable() {
+                @Override
+                public void run() {
+                    importPickedUserDict(picked);
+                }
+            });
+            return;
+        }
         if (requestCode != FILE_REQUEST) return;
 
         ValueCallback<Uri[]> callback = fileCallback;
@@ -412,9 +494,140 @@ public class MainActivity extends Activity {
         return fallback;
     }
 
+    /* ---------- 用户词典导入（MDX 单文件 / StarDict 三件套 zip） ---------- */
+
+    // 后台线程：把选中的 URI 复制到 cache，再交给 UserDictStore 校验入库。
+    private void importPickedUserDict(Uri uri) {
+        File tmp = null;
+        File renamed = null;
+        String json;
+        try {
+            String display = displayName(uri);
+            String ext = dictExtension(display);
+            tmp = File.createTempFile("userdict-", ext.length() > 0 ? ext : ".tmp",
+                    getCacheDir());
+            copyUriCapped(uri, tmp, USER_DICT_MAX_BYTES);
+            if (ext.length() == 0) {
+                String sniff = sniffDictExtension(tmp);
+                if (sniff.length() > 0) {
+                    renamed = new File(getCacheDir(), tmp.getName() + "." + sniff);
+                    if (!tmp.renameTo(renamed)) renamed = null;
+                }
+            }
+            File source = renamed != null ? renamed : tmp;
+            json = userDictStore == null
+                    ? "{\"ok\":false,\"error\":\"openfail\"}"
+                    : userDictStore.importFile(source, display);
+        } catch (Exception e) {
+            json = "toolarge".equals(e.getMessage())
+                    ? "{\"ok\":false,\"error\":\"toolarge\"}"
+                    : "{\"ok\":false,\"error\":\"openfail\"}";
+        } finally {
+            if (tmp != null) tmp.delete();
+            if (renamed != null && renamed != tmp) renamed.delete();
+        }
+        notifyUserDictCallback("__userDictImportResult", json);
+    }
+
+    /** 复制 content:// 到临时文件，超过上限直接中止。 */
+    private void copyUriCapped(Uri uri, File target, long cap) throws Exception {
+        InputStream input = getContentResolver().openInputStream(uri);
+        if (input == null) throw new Exception("openfail");
+        FileOutputStream output = new FileOutputStream(target);
+        long total = 0;
+        try {
+            byte[] buffer = new byte[32768];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                total += read;
+                if (total > cap) throw new Exception("toolarge");
+                output.write(buffer, 0, read);
+            }
+        } finally {
+            try { input.close(); } catch (Exception ignored) { }
+            try { output.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static String dictExtension(String name) {
+        if (name == null) return "";
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".mdx")) return ".mdx";
+        if (lower.endsWith(".zip")) return ".zip";
+        int dot = lower.lastIndexOf('.');
+        if (dot > 0 && lower.length() - dot <= 9
+                && lower.substring(dot + 1).matches("[a-z0-9]+")) {
+            return lower.substring(dot);
+        }
+        return "";
+    }
+
+    // 没有扩展名时按文件头判断：ZIP 的 PK\x03\x04，或 MDX 头部长度 + UTF-16LE '<'。
+    private static String sniffDictExtension(File file) {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(file);
+            byte[] head = new byte[8];
+            int read = in.read(head);
+            if (read >= 4 && head[0] == 'P' && head[1] == 'K'
+                    && head[2] == 3 && head[3] == 4) {
+                return "zip";
+            }
+            if (read >= 6) {
+                long len = ((long) (head[0] & 0xff) << 24)
+                        | ((long) (head[1] & 0xff) << 16)
+                        | ((long) (head[2] & 0xff) << 8)
+                        | (long) (head[3] & 0xff);
+                if (len > 16 && len <= 4L * 1024 * 1024
+                        && head[4] == 0x3c && head[5] == 0x00) {
+                    return "mdx";
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Exception ignored) { }
+            }
+        }
+        return "";
+    }
+
+    private void notifyUserDictCallback(final String callback, final String json) {
+        if (webView == null) return;
+        final String payload = json == null || json.length() == 0 ? "{\"ok\":false}" : json;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) return;
+                webView.evaluateJavascript("window." + callback
+                        + " && window." + callback + "(" + payload + ")", null);
+            }
+        });
+    }
+
+    // 应用主题固定 Light(网页自己管配色),Configuration 的 uiMode 恒为否;
+    // 跟随系统要看系统全局的深色开关 UiModeManager.getNightMode()。
     private boolean isNightMode() {
+        try {
+            UiModeManager um = (UiModeManager) getSystemService(Context.UI_MODE_SERVICE);
+            if (um != null) {
+                int nm = um.getNightMode();
+                if (nm == UiModeManager.MODE_NIGHT_YES) return true;
+                if (nm == UiModeManager.MODE_NIGHT_NO) return false;
+            }
+        } catch (Exception ignored) { }
         int mode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         return mode == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    // 系统明暗切换时 Activity 不重建(manifest 已加 uiMode),这里同步状态栏并通知页面重算主题。
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 只通知页面重算主题(手动浅色/深色时页面会保持不动并自己回调 setTheme),这里不直接改状态栏。
+        if (webView != null && pageReady) {
+            webView.evaluateJavascript("window.__sysThemeChanged && window.__sysThemeChanged()", null);
+        }
     }
 
     private void applySystemBarTheme(boolean dark) {
@@ -532,13 +745,25 @@ public class MainActivity extends Activity {
     }
 
     private String requestDeepSeek(String body, String key) {
+        return requestAi(AI_URL, body, key);
+    }
+
+    // 自定义 OpenAI 兼容接口:只允许 https;连接 30s、读取 180s。
+    private String requestAi(String endpoint, String body, String key) {
         HttpURLConnection connection = null;
         try {
-            URL url = new URL(AI_URL);
+            String target = nz(endpoint);
+            if (target.isEmpty()) target = AI_URL;
+            String scheme = Uri.parse(target).getScheme();
+            String host = Uri.parse(target).getHost();
+            if (!"https".equalsIgnoreCase(scheme) || host == null || host.isEmpty()) {
+                return errorJson("AI 接口地址无效，只支持 https 地址");
+            }
+            URL url = new URL(target);
             connection = (HttpURLConnection) url.openConnection();
             connection.setRequestMethod("POST");
             connection.setConnectTimeout(30000);
-            connection.setReadTimeout(180000);
+            connection.setReadTimeout(300000);
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             connection.setRequestProperty("Authorization", "Bearer " + key);
@@ -556,13 +781,30 @@ public class MainActivity extends Activity {
             JSONObject object = new JSONObject(raw);
             JSONArray choices = object.optJSONArray("choices");
             if (choices == null || choices.length() == 0) return errorJson("接口没有返回内容");
-            JSONObject message = choices.getJSONObject(0).optJSONObject("message");
+            JSONObject choice0 = choices.optJSONObject(0);
+            String finish = choice0 == null ? "" : choice0.optString("finish_reason", "");
+            JSONObject message = choice0 == null ? null : choice0.optJSONObject("message");
             String content = message == null ? null : message.optString("content");
-            if (content == null || content.trim().isEmpty()) return errorJson("接口没有返回内容");
+            if (content == null || content.trim().isEmpty()) {
+                if ("length".equals(finish)) {
+                    JSONObject cut = new JSONObject();
+                    cut.put("ok", false);
+                    cut.put("truncated", true);
+                    cut.put("error", "接口没有返回内容（输出被长度限制截断）");
+                    return cut.toString();
+                }
+                return errorJson("接口没有返回内容");
+            }
 
             JSONObject result = new JSONObject();
             result.put("ok", true);
             result.put("content", content);
+            if (finish != null && !finish.isEmpty()) result.put("finish", finish);
+            if (message != null && message.has("reasoning_content")) {
+                result.put("reasoning", message.optString("reasoning_content", ""));
+            }
+            JSONObject usage = object.optJSONObject("usage");
+            if (usage != null) result.put("usage", usage);
             return result.toString();
         } catch (Exception e) {
             return errorJson(message(e));
@@ -571,37 +813,169 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String requestTencent(String body) {
+    private void ensureBingSession(boolean force) throws Exception {
+        long now = System.currentTimeMillis();
+        if (!force && bingToken.length() > 0 && now - bingAt < 20L * 60 * 1000) return;
+        synchronized (bingLock) {
+            now = System.currentTimeMillis();
+            if (!force && bingToken.length() > 0 && now - bingAt < 20L * 60 * 1000) return;
+            HttpURLConnection connection = null;
+            try {
+                URL url = new URL(BING_PAGE);
+                connection = (HttpURLConnection) url.openConnection();
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(30000);
+                connection.setRequestProperty("User-Agent", UA);
+                connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+                connection.setRequestProperty("Accept",
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                int code = connection.getResponseCode();
+                String html = readAll(code >= 400 ? connection.getErrorStream()
+                                                  : connection.getInputStream());
+                if (code < 200 || code >= 300) throw new Exception("Bing 页面返回 " + code);
+
+                StringBuilder cookies = new StringBuilder();
+                for (Map.Entry<String, List<String>> entry : connection.getHeaderFields().entrySet()) {
+                    if (entry.getKey() == null || !"Set-Cookie".equalsIgnoreCase(entry.getKey())) continue;
+                    List<String> lines = entry.getValue();
+                    for (int i = 0; lines != null && i < lines.size(); i++) {
+                        String line = lines.get(i);
+                        if (line == null) continue;
+                        int semi = line.indexOf(';');
+                        String pair = (semi >= 0 ? line.substring(0, semi) : line).trim();
+                        if (pair.indexOf('=') <= 0) continue;
+                        if (cookies.length() > 0) cookies.append("; ");
+                        cookies.append(pair);
+                    }
+                }
+
+                Matcher key = Pattern.compile(
+                        "params_AbusePreventionHelper\\s*=\\s*\\[(\\d+),\"([^\"]+)\"").matcher(html);
+                Matcher ig = Pattern.compile("IG:\"([^\"]+)\"").matcher(html);
+                Matcher iid = Pattern.compile("data-iid=\"([^\"]+)\"").matcher(html);
+                if (!key.find() || !ig.find() || !iid.find()) {
+                    throw new Exception("Bing 页面结构变了，拿不到翻译凭证");
+                }
+                bingKey = key.group(1);
+                bingToken = key.group(2);
+                bingIG = ig.group(1);
+                bingIID = iid.group(1);
+                bingCookie = cookies.toString();
+                bingAt = now;
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }
+    }
+
+    private String requestBing(String text) {
+        String source = nz(text);
+        if (source.isEmpty()) return errorJson("要翻译的段落是空的");
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                ensureBingSession(attempt > 0);
+                HttpURLConnection connection = null;
+                try {
+                    String query = "?isVertical=1"
+                            + "&IG=" + URLEncoder.encode(bingIG, "UTF-8")
+                            + "&IID=" + URLEncoder.encode(bingIID, "UTF-8");
+                    URL url = new URL(BING_URL + query);
+                    connection = (HttpURLConnection) url.openConnection();
+                    connection.setRequestMethod("POST");
+                    connection.setConnectTimeout(15000);
+                    connection.setReadTimeout(40000);
+                    connection.setDoOutput(true);
+                    connection.setRequestProperty("Content-Type",
+                            "application/x-www-form-urlencoded; charset=UTF-8");
+                    connection.setRequestProperty("User-Agent", UA);
+                    connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+                    connection.setRequestProperty("Accept", "*/*");
+                    connection.setRequestProperty("Referer", "https://cn.bing.com/translator");
+                    connection.setRequestProperty("Origin", "https://cn.bing.com");
+                    connection.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+                    if (bingCookie.length() > 0) connection.setRequestProperty("Cookie", bingCookie);
+
+                    String body = "fromLang=en&to=zh-Hans"
+                            + "&text=" + URLEncoder.encode(source, "UTF-8")
+                            + "&token=" + URLEncoder.encode(bingToken, "UTF-8")
+                            + "&key=" + URLEncoder.encode(bingKey, "UTF-8");
+                    OutputStream output = connection.getOutputStream();
+                    output.write(body.getBytes("UTF-8"));
+                    output.flush();
+                    output.close();
+
+                    int code = connection.getResponseCode();
+                    String raw = readAll(code >= 400 ? connection.getErrorStream()
+                                                     : connection.getInputStream());
+                    if (code == 429) return errorJson("Bing 请求太频繁，请稍后再试");
+                    if (code == 401 || code == 403) {
+                        if (attempt == 0) continue;
+                        return errorJson("Bing 要求人机验证，请稍后再试");
+                    }
+                    if (code < 200 || code >= 300) {
+                        return errorJson("Bing 接口返回 " + code + " " + trim(raw));
+                    }
+
+                    JSONObject result = new JSONObject();
+                    JSONArray items = new JSONArray(raw);
+                    JSONObject first = items.optJSONObject(0);
+                    JSONArray translations = first == null ? null : first.optJSONArray("translations");
+                    JSONObject one = translations == null ? null : translations.optJSONObject(0);
+                    String zh = one == null ? "" : nz(one.optString("text", ""));
+                    if (zh.isEmpty()) {
+                        if (attempt == 0) continue;
+                        return errorJson("Bing 没有返回译文");
+                    }
+                    result.put("ok", true);
+                    result.put("content", zh);
+                    return result.toString();
+                } catch (Exception e) {
+                    if (attempt == 0) continue;
+                    return errorJson(message(e));
+                } finally {
+                    if (connection != null) connection.disconnect();
+                }
+            }
+            return errorJson("Bing 翻译失败，请稍后再试");
+        } catch (Exception e) {
+            return errorJson(message(e));
+        }
+    }
+
+    private String requestMaimemo(String method, String path, String body, String token) {
         HttpURLConnection connection = null;
         try {
-            URL url = new URL(TC_URL);
+            String p = nz(path);
+            if (!p.startsWith("/")) return errorJson("墨墨接口路径不对");
+            String tk = nz(token);
+            if (tk.isEmpty()) return errorJson("还没有绑定墨墨 Token");
+            URL url = new URL(MM_URL + p);
             connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(20000);
-            connection.setReadTimeout(90000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            connection.setRequestProperty("Origin", "https://transmart.qq.com");
-            connection.setRequestProperty("Referer", "https://transmart.qq.com/zh-CN/index");
+            boolean post = !"GET".equalsIgnoreCase(method);
+            connection.setRequestMethod(post ? "POST" : "GET");
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(30000);
+            connection.setRequestProperty("Authorization", "Bearer " + tk);
+            connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("User-Agent", UA);
-
-            OutputStream output = connection.getOutputStream();
-            output.write(body.getBytes("UTF-8"));
-            output.flush();
-            output.close();
+            if (post) {
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                OutputStream output = connection.getOutputStream();
+                String payload = body == null || body.trim().isEmpty() ? "{}" : body;
+                output.write(payload.getBytes("UTF-8"));
+                output.flush();
+                output.close();
+            }
 
             int code = connection.getResponseCode();
             InputStream input = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
             String raw = readAll(input);
-            if (code < 200 || code >= 300) {
-                String preview = raw == null ? "" : raw.trim();
-                if (preview.length() > 200) preview = preview.substring(0, 200) + "…";
-                return errorJson("接口返回 " + code + " " + preview);
-            }
-
             JSONObject result = new JSONObject();
-            result.put("ok", true);
-            result.put("content", raw);
+            result.put("ok", code >= 200 && code < 300);
+            result.put("status", code);
+            result.put("body", raw == null ? "" : raw);
             return result.toString();
         } catch (Exception e) {
             return errorJson(message(e));
@@ -701,7 +1075,21 @@ public class MainActivity extends Activity {
 
     // 主路径走 Release API;失败退到 releases/latest 的重定向取 tag,再失败试镜像前缀。
     // 重定向兜底拿不到 assets,只能按命名规则拼安装包地址,可能 404,所以只做最后兜底。
-    private String requestUpdate() {
+    // 测试版同时看预发布和正式版,取版本较高的一份:正式版已超过当前测试版时也能拿到。
+    private String requestUpdate(String channel) {
+        if ("beta".equals(channel)) {
+            String[] betaErr = new String[]{""};
+            String beta = latestPrerelease(GH_LIST_API, betaErr);
+            if (beta == null) beta = latestPrerelease(GH_MIRROR + GH_LIST_API, betaErr);
+            String[] stableErr = new String[]{""};
+            String stable = updateFromApi(GH_API, stableErr);
+            if (stable == null) stable = updateFromApi(GH_MIRROR + GH_API, stableErr);
+            String best = newerOf(beta, stable);
+            if (best != null && !best.isEmpty()) return best;
+            String why = betaErr[0].isEmpty() ? stableErr[0] : betaErr[0];
+            return errorJson("检查更新失败"
+                    + (why.isEmpty() ? ",请稍后重试" : ":" + why));
+        }
         String[] err = new String[]{""};
         String r = updateFromApi(GH_API, err);
         if (r == null) r = updateFromApi(GH_MIRROR + GH_API, err);
@@ -718,11 +1106,110 @@ public class MainActivity extends Activity {
                     result.put("notes", "");
                     result.put("url", GH_RELEASES + "/download/" + tag
                             + "/IdleRead-" + version + ".apk");
+                    result.put("pre", false);
                     return result.toString();
                 } catch (Exception ignored) { }
             }
         }
         return errorJson("检查更新失败" + (err[0].isEmpty() ? ",请稍后重试" : ":" + err[0]));
+    }
+
+    // 拉 releases 列表,挑未草稿、prerelease 里版本号最大的那条。
+    // 返回结果 JSON;列表正常但没有预发布返回空串;请求/解析失败返回 null(原因写 err[0])。
+    private String latestPrerelease(String url, String[] err) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(12000);
+            connection.setRequestProperty("Accept", "application/vnd.github+json");
+            connection.setRequestProperty("User-Agent", UA);
+            int code = connection.getResponseCode();
+            InputStream input = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            String raw = readAll(input);
+            if (code < 200 || code >= 300) {
+                err[0] = "接口返回 " + code + " " + trim(raw);
+                return null;
+            }
+            JSONArray list = new JSONArray(raw);
+            JSONObject best = null;
+            String bestVer = "";
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject o = list.optJSONObject(i);
+                if (o == null || o.optBoolean("draft", false)) continue;
+                if (!o.optBoolean("prerelease", false)) continue;
+                String v = stripV(o.optString("tag_name", ""));
+                if (v.isEmpty()) continue;
+                // 数据类预发布(如 dict-1.0.28)不是 App 版本，只认纯数字版本号。
+                if (!v.matches("\\d+(\\.\\d+)*")) continue;
+                if (best == null || verCmp(v, bestVer) > 0) { best = o; bestVer = v; }
+            }
+            if (best == null) return "";
+            String json = releaseJson(best, true);
+            return json == null ? "" : json;
+        } catch (Exception e) {
+            err[0] = message(e);
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    // 两份 release JSON 取版本较高的一份;空/null 当作没有。解析失败保留预发布那份。
+    private static String newerOf(String a, String b) {
+        if (a == null || a.isEmpty()) return b;
+        if (b == null || b.isEmpty()) return a;
+        try {
+            String va = new JSONObject(a).optString("version", "");
+            String vb = new JSONObject(b).optString("version", "");
+            return verCmp(vb, va) > 0 ? b : a;
+        } catch (Exception e) {
+            return a;
+        }
+    }
+
+    private static String stripV(String tag) {
+        String t = nz(tag).trim();
+        if (t.startsWith("v") || t.startsWith("V")) t = t.substring(1);
+        return t;
+    }
+
+    // 版本号比较:去前导 v、按 . 分段、缺位补 0、遇到 - 截断。别用字符串比大小。
+    private static int verCmp(String a, String b) {
+        String[] x = stripV(a).split("\\.");
+        String[] y = stripV(b).split("\\.");
+        int n = Math.max(x.length, y.length);
+        for (int i = 0; i < n; i++) {
+            int m = i < x.length ? leadInt(x[i]) : 0;
+            int k = i < y.length ? leadInt(y[i]) : 0;
+            if (m != k) return m > k ? 1 : -1;
+        }
+        return 0;
+    }
+
+    private static int leadInt(String s) {
+        int i = 0;
+        while (i < s.length() && Character.isDigit(s.charAt(i))) i++;
+        if (i == 0) return 0;
+        try { return Integer.parseInt(s.substring(0, i)); } catch (Exception e) { return 0; }
+    }
+
+    // 一个 release 对象 → 页面用的 JSON。pre 标记这条是不是预发布。
+    private String releaseJson(JSONObject object, boolean pre) throws Exception {
+        String version = stripV(object.optString("tag_name", ""));
+        if (version.isEmpty()) return null;
+        JSONObject apk = pickApk(object.optJSONArray("assets"));
+        JSONObject result = new JSONObject();
+        result.put("ok", true);
+        result.put("version", version);
+        result.put("notes", nz(object.optString("body", "")));
+        result.put("url", apk == null ? "" : nz(apk.optString("browser_download_url", "")));
+        // digest 形如 "sha256:xxxx";给页面显示和比对用,重定向兜底拿不到就留空。
+        result.put("sha", apk == null ? "" : nz(apk.optString("digest", "")));
+        result.put("size", apk == null ? 0 : apk.optLong("size", 0));
+        result.put("pre", pre);
+        return result.toString();
     }
 
     // 拉一次 Release API 并解析。成功返回 {ok:true,...};失败返回 null,原因写进 err[0]。
@@ -744,22 +1231,12 @@ public class MainActivity extends Activity {
                 return null;
             }
             JSONObject object = new JSONObject(raw);
-            String tag = nz(object.optString("tag_name", ""));
-            if (tag.isEmpty()) {
+            String json = releaseJson(object, false);
+            if (json == null) {
                 err[0] = "接口没返回版本号";
                 return null;
             }
-            String version = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
-            JSONObject apk = pickApk(object.optJSONArray("assets"));
-            JSONObject result = new JSONObject();
-            result.put("ok", true);
-            result.put("version", version);
-            result.put("notes", nz(object.optString("body", "")));
-            result.put("url", apk == null ? "" : nz(apk.optString("browser_download_url", "")));
-            // digest 形如 "sha256:xxxx";给页面显示和比对用,重定向兜底拿不到就留空。
-            result.put("sha", apk == null ? "" : nz(apk.optString("digest", "")));
-            result.put("size", apk == null ? 0 : apk.optLong("size", 0));
-            return result.toString();
+            return json;
         } catch (Exception e) {
             err[0] = message(e);
             return null;
@@ -1409,6 +1886,145 @@ public class MainActivity extends Activity {
         });
     }
 
+    /* ---------- 完整词典 ECDICT：下载 → SHA-256 → 安全解压 (1.7.6) ---------- */
+
+    private void notifyDict(final String state, final String text) {
+        notifyDictPack(state, text, false);
+    }
+
+    private void notifyDictProgress(final long done, final long total) {
+        notifyDictProgress(done, total, false);
+    }
+
+    private void notifyDictPack(final String state, final String text, final boolean big) {
+        if (webView == null) return;
+        final String payload = text == null ? "" : text;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (webView == null) return;
+                String fn = big ? "__dictBigPackResult" : "__dictPackResult";
+                webView.evaluateJavascript("window." + fn + " && window." + fn + "("
+                        + JSONObject.quote(state) + "," + JSONObject.quote(payload) + ")", null);
+            }
+        });
+    }
+
+    private void notifyDictProgress(final long done, final long total, final boolean big) {
+        if (webView == null) return;
+        final long d = done < 0 ? 0 : done;
+        final long t = total;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (webView == null) return;
+                String fn = big ? "__dictBigPackProgress" : "__dictPackProgress";
+                webView.evaluateJavascript("window." + fn + " && window." + fn + "("
+                        + d + "," + t + ")", null);
+            }
+        });
+    }
+
+    // 词典用同一个 RangeDownloader（全局单任务）。只拦「已有下载在跑」的情况，避免互相掐断。
+    private void startDictDownload(String rawUrl, String sha, String[] mirrors, boolean resume) {
+        startDictDownload(rawUrl, sha, mirrors, resume, false);
+    }
+
+    private void startDictDownload(String rawUrl, String sha, String[] mirrors,
+                                   boolean resume, final boolean big) {
+        final DictStore store = big ? dictBigStore : dictStore;
+        if (store == null) {
+            notifyDictPack("fail", "词典存储不可用", big);
+            return;
+        }
+        if (!resume && RangeDownloader.busy()) {
+            notifyDictPack("fail", "正在下载其它文件，请稍后再试", big);
+            return;
+        }
+        try {
+            File target = store.zipFile();
+            File cache = target.getParentFile();
+            if (cache != null && !cache.exists()) cache.mkdirs();
+            if (!resume && target.exists()) target.delete();
+            if (big) {
+                dictBigRawUrl = rawUrl;
+                dictBigSha = nz(sha);
+                dictBigMirrors = mirrors;
+                dictBigPaused = false;
+            } else {
+                dictRawUrl = rawUrl;
+                dictSha = nz(sha);
+                dictMirrors = mirrors;
+                dictPaused = false;
+            }
+            notifyDictPack("downloading", resume ? "正在接着下载" : "正在测速选源", big);
+            keepScreenOn(true);
+            RangeDownloader.start(rawUrl, mirrors, target, resume, false,
+                    new RangeDownloader.Listener() {
+                @Override public void onProbe(int alive, String best) {
+                    if (alive <= 0) return;
+                    notifyDictPack("downloading", "已选 " + alive + " 个源（最快 " + best + "）", big);
+                }
+
+                @Override public void onProgress(long done, long total) {
+                    notifyDictProgress(done, total, big);
+                }
+
+                @Override public void onPause(long done, long total) {
+                    if (big) dictBigPaused = true; else dictPaused = true;
+                    keepScreenOn(false);
+                    notifyDictPack("paused", "已暂停，已下 " + percent(done, total) + "%，可以接着下", big);
+                }
+
+                @Override public void onDone(File file) {
+                    keepScreenOn(false);
+                    onDictFileReady(file, big);
+                }
+
+                @Override public void onError(String text) {
+                    keepScreenOn(false);
+                    notifyDictPack("fail", "下载失败：" + text, big);
+                }
+            });
+        } catch (Exception e) {
+            keepScreenOn(false);
+            notifyDictPack("fail", "下载失败：" + message(e), big);
+        }
+    }
+
+    // 校验 + 解压放后台线程，别卡住下载回调线程或页面。
+    private void onDictFileReady(final File file) {
+        onDictFileReady(file, false);
+    }
+
+    private void onDictFileReady(final File file, final boolean big) {
+        if (network == null || network.isShutdown()) return;
+        final DictStore store = big ? dictBigStore : dictStore;
+        final String sha = big ? dictBigSha : dictSha;
+        notifyDictPack("downloading", "下载完成，正在安装…", big);
+        keepScreenOn(true);
+        network.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (!file.exists()) {
+                        notifyDictPack("fail", "下载的文件不见了，请重试", big);
+                        return;
+                    }
+                    String result = store == null ? "fail:词典存储不可用" : store.install(file, sha);
+                    if ("ok".equals(result)) {
+                        notifyDictPack("ok", (big ? "大词库" : "完整词典") + "已安装", big);
+                    } else if ("badhash".equals(result)) {
+                        notifyDictPack("badhash", "哈希值不同，可能存在风险，已删除，请重试", big);
+                    } else if (result != null && result.startsWith("fail:")) {
+                        notifyDictPack("fail", result.substring(5), big);
+                    } else {
+                        notifyDictPack("fail", "安装失败", big);
+                    }
+                } finally {
+                    keepScreenOn(false);
+                }
+            }
+        });
+    }
+
     private boolean isPackageInstalled(String pkg) {
         try {
             getPackageManager().getPackageInfo(pkg, 0);
@@ -1557,13 +2173,26 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void deliverTcResult(final String id, final String payload) {
+    private void deliverBingResult(final String id, final String payload) {
         if (webView == null) return;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (webView == null) return;
-                String script = "window.__tcResult(" + JSONObject.quote(id) + ","
+                String script = "window.__bingResult(" + JSONObject.quote(id) + ","
+                        + JSONObject.quote(payload) + ")";
+                webView.evaluateJavascript(script, null);
+            }
+        });
+    }
+
+    private void deliverMmResult(final String id, final String payload) {
+        if (webView == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) return;
+                String script = "window.__mmResult(" + JSONObject.quote(id) + ","
                         + JSONObject.quote(payload) + ")";
                 webView.evaluateJavascript(script, null);
             }
@@ -1581,6 +2210,43 @@ public class MainActivity extends Activity {
                 webView.evaluateJavascript(script, null);
             }
         });
+    }
+
+    // AI 生成期间的保活:启动前台服务 + 唤醒锁,结束时停掉并恢复 WebView 暂停策略。
+    private void setAiKeepAlive(final boolean on, final String text) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                boolean was = keepAliveActive;
+                keepAliveActive = on;
+                try {
+                    if (on) {
+                        if (!was) {
+                            Intent it = new Intent(MainActivity.this, KeepAliveService.class);
+                            it.setAction(KeepAliveService.ACTION_START);
+                            it.putExtra(KeepAliveService.EXTRA_TEXT, nz(text));
+                            if (Build.VERSION.SDK_INT >= 26) startForegroundService(it);
+                            else startService(it);
+                            requestNotifyPermissionOnce();
+                        } else {
+                            KeepAliveService.updateText(MainActivity.this, nz(text));
+                        }
+                    } else {
+                        stopService(new Intent(MainActivity.this, KeepAliveService.class));
+                        if (activityPaused && webView != null) webView.onPause();
+                    }
+                } catch (Exception ignored) { }
+            }
+        });
+    }
+
+    private void requestNotifyPermissionOnce() {
+        if (Build.VERSION.SDK_INT < 33 || notifyPermAsked) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        notifyPermAsked = true;
+        try {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1004);
+        } catch (Exception ignored) { }
     }
 
     private void deliverAiResult(final String id, final String payload) {
@@ -1772,6 +2438,7 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     pageReady = true;
+                    applySystemBarTheme(pageDark);
                     takePendingImport();
                     deliverRoute();
                     // 上次下好、校验通过但还没装的包：让更新页直接显示「安装」按钮。
@@ -1785,9 +2452,16 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    pageDark = dark;
                     applySystemBarTheme(dark);
                 }
             });
+        }
+
+        // 页面启动时问一次系统当前是否深色,作为 prefers-color-scheme 不生效时的兜底。
+        @JavascriptInterface
+        public boolean systemDark() {
+            return isNightMode();
         }
 
         @JavascriptInterface
@@ -1826,11 +2500,11 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void aiChat(final String id, final String body, final String key) {
-            if (network == null || network.isShutdown()) {
+            if (aiPool == null || aiPool.isShutdown()) {
                 deliverAiResult(id, errorJson("应用已退出"));
                 return;
             }
-            network.execute(new Runnable() {
+            aiPool.execute(new Runnable() {
                 @Override
                 public void run() {
                     deliverAiResult(id, requestDeepSeek(body, key));
@@ -1838,22 +2512,58 @@ public class MainActivity extends Activity {
             });
         }
 
+        // OpenAI 兼容网关:页面传完整 endpoint(必须 https),原生只负责发请求与解析。
         @JavascriptInterface
-        public void translate(final String id, final String body) {
+        public void aiChatUrl(final String id, final String url, final String body, final String key) {
+            if (aiPool == null || aiPool.isShutdown()) {
+                deliverAiResult(id, errorJson("应用已退出"));
+                return;
+            }
+            aiPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    deliverAiResult(id, requestAi(url, body, key));
+                }
+            });
+        }
+
+        // 页面开始/结束 AI 生成时调用,原生侧开/关前台保活服务并通知进度文案。
+        @JavascriptInterface
+        public void aiKeepAlive(final boolean on, final String text) {
+            setAiKeepAlive(on, text);
+        }
+
+        @JavascriptInterface
+        public void bingTranslate(final String id, final String text) {
             if (network == null || network.isShutdown()) {
-                deliverTcResult(id, errorJson("应用已退出"));
+                deliverBingResult(id, errorJson("应用已退出"));
                 return;
             }
             network.execute(new Runnable() {
                 @Override
                 public void run() {
-                    deliverTcResult(id, requestTencent(body));
+                    deliverBingResult(id, requestBing(text));
                 }
             });
         }
 
         @JavascriptInterface
-        public void checkUpdate(final String id) {
+        public void maimemoCall(final String id, final String method, final String path,
+                                final String body, final String token) {
+            if (network == null || network.isShutdown()) {
+                deliverMmResult(id, errorJson("应用已退出"));
+                return;
+            }
+            network.execute(new Runnable() {
+                @Override
+                public void run() {
+                    deliverMmResult(id, requestMaimemo(method, path, body, token));
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void checkUpdate(final String id, final String channel) {
             if (network == null || network.isShutdown()) {
                 deliverUpdateResult(id, errorJson("应用已退出"));
                 return;
@@ -1861,7 +2571,7 @@ public class MainActivity extends Activity {
             network.execute(new Runnable() {
                 @Override
                 public void run() {
-                    deliverUpdateResult(id, requestUpdate());
+                    deliverUpdateResult(id, requestUpdate(channel));
                 }
             });
         }
@@ -1967,6 +2677,162 @@ public class MainActivity extends Activity {
         public void resumeTtsPackDownload() {
             if (!ttsPaused || ttsRawUrl.isEmpty()) return;
             startTtsPackDownload(ttsRawUrl, ttsPackName, ttsPackSha, ttsMirrors, true, false);
+        }
+
+        /* ---------- 用户词典：导入 / 列表 / 启用 / 删除 / 查词 ---------- */
+
+        @JavascriptInterface
+        public void pickUserDict() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                            "application/zip", "application/octet-stream"});
+                    try {
+                        startActivityForResult(intent, USER_DICT_REQUEST);
+                    } catch (Exception e) {
+                        notifyUserDictCallback("__userDictImportResult",
+                                "{\"ok\":false,\"error\":\"unsupported\"}");
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String userDictList() {
+            return userDictStore == null ? "{\"ok\":false}" : userDictStore.listJson();
+        }
+
+        @JavascriptInterface
+        public void userDictSetActive(final String id) {
+            if (network == null) return;
+            network.execute(new Runnable() {
+                @Override
+                public void run() {
+                    String json = userDictStore == null
+                            ? "{\"ok\":false,\"error\":\"openfail\",\"active\":\"\"}"
+                            : userDictStore.setActive(id);
+                    notifyUserDictCallback("__userDictActiveResult", json);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void userDictDelete(final String id) {
+            if (network == null) return;
+            network.execute(new Runnable() {
+                @Override
+                public void run() {
+                    String json = userDictStore == null
+                            ? "{\"ok\":false,\"error\":\"openfail\",\"active\":\"\"}"
+                            : userDictStore.delete(id);
+                    notifyUserDictCallback("__userDictDeleteResult", json);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String userDictLookup(String word) {
+            return userDictStore == null ? "{\"ok\":false}" : userDictStore.lookup(word);
+        }
+
+        @JavascriptInterface
+        public String userDictLookupIn(String id, String word) {
+            return userDictStore == null
+                    ? "{\"ok\":false}" : userDictStore.lookupIn(id, word);
+        }
+
+        /* ---------- 完整词典 ECDICT ---------- */
+
+        @JavascriptInterface
+        public String dictStatus() {
+            return dictStore == null ? "{\"installed\":false}" : dictStore.status();
+        }
+
+        @JavascriptInterface
+        public String dictLookup(String word) {
+            return dictStore == null ? "{\"ok\":false}" : dictStore.lookup(word);
+        }
+
+        @JavascriptInterface
+        public void dictInstall(final String url, final String mirrors, final String sha) {
+            String link = nz(url);
+            Uri uri = Uri.parse(link);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme();
+            String host = uri.getHost() == null ? "" : uri.getHost();
+            if (!"https".equals(scheme)) {
+                notifyDict("fail", "只能下载 https 链接");
+                return;
+            }
+            if (!isApkHost(host)) {
+                notifyDict("fail", "这个地址不是官方发布链接");
+                return;
+            }
+            startDictDownload(link, sha, sanitizeMirrors(mirrors), false);
+        }
+
+        @JavascriptInterface
+        public void dictPauseDownload() {
+            if (RangeDownloader.busy()) RangeDownloader.pause();
+        }
+
+        @JavascriptInterface
+        public void dictResumeDownload() {
+            if (!dictPaused || dictRawUrl.isEmpty()) return;
+            startDictDownload(dictRawUrl, dictSha, dictMirrors, true);
+        }
+
+        @JavascriptInterface
+        public void dictDelete() {
+            if (dictStore == null) return;
+            dictStore.delete();
+        }
+
+        @JavascriptInterface
+        public String dictBigStatus() {
+            return dictBigStore == null ? "{\"installed\":false}" : dictBigStore.status();
+        }
+
+        @JavascriptInterface
+        public String dictBigLookup(String word) {
+            return dictBigStore == null ? "{\"ok\":false}" : dictBigStore.lookup(word);
+        }
+
+        @JavascriptInterface
+        public void dictBigInstall(final String url, final String mirrors, final String sha) {
+            String link = nz(url);
+            Uri uri = Uri.parse(link);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme();
+            String host = uri.getHost() == null ? "" : uri.getHost();
+            if (!"https".equals(scheme)) {
+                notifyDictPack("fail", "只能下载 https 链接", true);
+                return;
+            }
+            if (!isApkHost(host)) {
+                notifyDictPack("fail", "这个地址不是官方发布链接", true);
+                return;
+            }
+            startDictDownload(link, sha, sanitizeMirrors(mirrors), false, true);
+        }
+
+        @JavascriptInterface
+        public void dictBigPauseDownload() {
+            if (RangeDownloader.busy()) RangeDownloader.pause();
+        }
+
+        @JavascriptInterface
+        public void dictBigResumeDownload() {
+            if (!dictBigPaused || dictBigRawUrl.isEmpty()) return;
+            startDictDownload(dictBigRawUrl, dictBigSha, dictBigMirrors, true, true);
+        }
+
+        @JavascriptInterface
+        public void dictBigDelete() {
+            if (dictBigStore == null) return;
+            dictBigStore.delete();
         }
 
         // 打开 Google Play 的引擎详情页。

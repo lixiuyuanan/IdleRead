@@ -18,7 +18,7 @@ SDK = os.environ.get("ANDROID_SDK_ROOT") or os.path.join(
 BUILD_TOOLS = os.path.join(SDK, "build-tools", "34.0.0")
 PLATFORM = os.path.join(SDK, "platforms", "android-34", "android.jar")
 JDK = os.environ.get("JAVA_HOME") or os.path.join(
-    os.environ.get("ProgramFiles", r"C:\Program Files"),
+    os.environ.get("ProgramFiles", "C:\\Program Files"),
     "Microsoft", "jdk-17.0.7.7-hotspot")
 
 AAPT2 = os.path.join(BUILD_TOOLS, "aapt2.exe")
@@ -30,12 +30,18 @@ KEYTOOL = os.path.join(JDK, "bin", "keytool.exe")
 
 KEYSTORE = os.path.join(TOOLS, "debug.keystore")
 RELEASE_PROPS = os.path.join(TOOLS, "keystore.properties")
-VERSION_NAME = "1.7.3.2"
-VERSION_CODE = "47"
+VERSION_NAME = "1.9.8.2"
+VERSION_CODE = "82"
+
+
+def display_cmd(cmd):
+    if not isinstance(cmd, list):
+        return str(cmd)
+    return " ".join(("pass:<hidden>" if isinstance(x, str) and x.startswith(("pass:", "file:")) else x) for x in cmd)
 
 
 def run(cmd):
-    print("+", " ".join(cmd) if isinstance(cmd, list) else cmd)
+    print("+", display_cmd(cmd))
     env = os.environ.copy()
     env["JAVA_HOME"] = JDK
     proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
@@ -111,8 +117,13 @@ def make_dex(classes_dir):
                 classes.append(os.path.join(base, name))
     if not classes:
         raise SystemExit("没有编译出 class 文件")
+    # class 数量多了以后直接把路径全塞给 d8 会超 Windows 命令行上限,先打 jar。
+    jar_path = os.path.join(BUILD, "classes.jar")
+    with zipfile.ZipFile(jar_path, "w", zipfile.ZIP_DEFLATED) as jar:
+        for path in classes:
+            jar.write(path, os.path.relpath(path, classes_dir).replace(os.sep, "/"))
     run([D8, "--lib", PLATFORM, "--release",
-         "--output", os.path.join(BUILD, "dex")] + classes)
+         "--output", os.path.join(BUILD, "dex"), jar_path])
     dex = os.path.join(BUILD, "dex", "classes.dex")
     if not os.path.exists(dex):
         raise SystemExit("d8 没有生成 classes.dex")
@@ -192,6 +203,7 @@ def badging(apk_path):
 
 def main():
     check_tools()
+    run([sys.executable, os.path.join(TOOLS, "build_js.py")])
     clean()
     resource_apk = compile_resources()
     classes_dir = compile_java()

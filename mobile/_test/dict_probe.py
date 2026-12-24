@@ -1,352 +1,363 @@
 # -*- coding: utf-8 -*-
-"""联网重词典(词性+释义)、覆盖缓存与「不会」词样式的无头自检(1.5.7 A+C1)。
+"""闲读 1.7.6 完整词典(ECDICT)解耦的无头自检。
 
-外部请求全部用本地 stub 顶掉:装一个只有 dictWord 的假 Android 桥,
-让它在 setTimeout 里回调 window.__dictResult。所以这条链路一次点击只发一个请求,
-测试也不会真去打有道接口。无桥 / stub 返回错误 = 失败路径,应落到「稍后再试」。
+用 window.Android 的 JS stub 模拟原生桥;真实 Java 解压/查询另见
+mobile/_test/dict/run_java_test.py。
 
     python mobile/_test/dict_probe.py
 """
 import json
 import os
+import shutil
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# 每次跑用全新的 profile:IndexedDB 里的「重译」覆盖不能串到下一轮基线。
+_PROFILE = os.path.join(HERE, "profile_dict_%d" % os.getpid())
+os.environ["IDLEREAD_CDP_PROFILE"] = _PROFILE
+os.environ.setdefault("IDLEREAD_CDP_PORT", "9455")
 from cdp import CDP  # noqa: E402
 
-URL = "http://127.0.0.1:8765/index.html"
+URL = "http://127.0.0.1:8765/index.html?dictdebug=1"
 BLANK = "http://127.0.0.1:8765/app.css"
 STORE = "ldleRead.mobile.v1"
-DB = "ldleRead.mobile"
-MISS = "该词汇未收录，点我翻译"
+REAL_SHA = "ddc8964528225782478ec5ee8c1da0ae8683f9155c433f6e2514a91b440d9944"
 
-# 假桥:window.Android 只露 dictWord,其余(translate/ttsSpeak)一律没有,
-# 于是词典失败时腾讯回退也必然失败,正好落在「稍后再试」。
-STUB = """(function(){
-  window.__stubHits = 0;
-  window.Android = {
-    dictWord: function (id, word) {
-      window.__stubHits++;
-      window.__stubLast = word;
-      var body = window.__stubOk
-        ? {ok: true, content: JSON.stringify({
-             phon: 'b\\u028ak',
-             trs: [{pos: 'n.', tran: '联网释义·名词，测试用'},
-                   {pos: 'v.', tran: '联网释义·动词，测试用'},
-                   {tran: '不带词性的一行'}]})}
-        : {ok: false, error: '词典接口返回 429 '};
-      setTimeout(function () { window.__dictResult(id, JSON.stringify(body)); }, 30);
+fails = []
+
+
+def chk(name, got, want):
+    ok = got == want if not isinstance(want, tuple) else want[0] <= got <= want[1]
+    print(("OK   " if ok else "FAIL "), name, "|", got, "want", want)
+    if not ok:
+        fails.append(name)
+
+
+def chk_true(name, cond, detail=""):
+    print(("OK   " if cond else "FAIL "), name, "|", detail)
+    if not cond:
+        fails.append(name)
+
+
+STUB = r"""
+window.__stub = {
+  installed: false, version: '2.1.0', entries: 4,
+  data: {}, override: {}, force: null, lookups: 0, lastArgs: null
+};
+window.Android = {
+  onReady: function () {}, setTheme: function () {},
+  apkReady: function () { return ''; },
+  ttsStatus: function () { return 'ok'; }, ttsVoiceInfo: function () { return '{}'; },
+  checkUpdate: function () {}, syncMirrors: function () {}, checkMirrors: function () {},
+  dictStatus: function () {
+    var s = window.__stub;
+    return JSON.stringify(s.installed
+      ? { installed: true, version: s.version, entries: s.entries }
+      : { installed: false });
+  },
+  dictLookup: function (w) {
+    var s = window.__stub; s.lookups++;
+    var d = s.data[String(w || '').toLowerCase()];
+    return d ? JSON.stringify({ ok: true, phon: d[0], trans: d[1] })
+             : JSON.stringify({ ok: false });
+  },
+  dictDelete: function () { window.__stub.installed = false; window.__stub.data = {}; },
+  dictInstall: function (url, mirrors, sha) {
+    var s = window.__stub; s.lastArgs = [url, mirrors, sha];
+    if (s.force === 'badhash') {
+      setTimeout(function () { window.__dictPackResult && window.__dictPackResult('badhash', '哈希值不同，可能存在风险'); }, 30);
+      return;
     }
-  };
-})()"""
-
-
-def clear_sc_words(c):
-    """profile 是复用的,上一轮 flash_probe 塞的 w:/dw: 会让缺词直接命中缓存,先清干净。"""
-    js = ("new Promise(function(res){var r=indexedDB.open(%r,2);"
-          "r.onsuccess=function(){var db=r.result;"
-          "var tx=db.transaction('sc','readwrite'),os=tx.objectStore('sc'),n=0;"
-          "os.getAllKeys().onsuccess=function(e){"
-          "e.target.result.forEach(function(k){var s=String(k);"
-          "if(s.indexOf('w:')===0||s.indexOf('dw:')===0){os['delete'](k);n++;}});};;"
-          "tx.oncomplete=function(){db.close();res('del '+n);};"
-          "tx.onerror=function(){db.close();res('err');};};"
-          "r.onerror=function(){res('open-fail');};})" % DB)
-    return c.ev(js, awaitp=True)
+    if (s.force === 'fail') {
+      setTimeout(function () { window.__dictPackResult && window.__dictPackResult('fail', '无法写入安装目录'); }, 30);
+      return;
+    }
+    if (s.force === 'manual') return;
+    window.__dictPackProgress && window.__dictPackProgress(35, 100);
+    setTimeout(function () {
+      s.installed = true;
+      window.__dictPackResult && window.__dictPackResult('ok', '完整词典已安装');
+    }, 80);
+  },
+  dictPauseDownload: function () {}, dictResumeDownload: function () {},
+  dictWord: function (id, word) {
+    var s = window.__stub; s.dwCalls = (s.dwCalls || 0) + 1;
+    var ov = s.override[String(word || '').toLowerCase()];
+    setTimeout(function () {
+      var content = ov
+        ? JSON.stringify({ phon: ov[0], trs: [{ pos: '', tran: ov[1] }] })
+        : JSON.stringify({ phon: '', trs: [{ pos: '', tran: '联网释义' }] });
+      // 原生协议:{ok, content},content 才是词典 JSON 字符串。
+      window.__dictResult && window.__dictResult(id, JSON.stringify({ ok: true, content: content }));
+    }, 15);
+  }
+};
+"""
 
 
 def boot(c):
+    c.nav(BLANK)
+    time.sleep(.4)
+    c.ev("localStorage.setItem(%r,%s)" % (STORE, json.dumps({
+        "version": 4,
+        "settings": {"onboarded": 1, "last_level": 2, "update_freq": "never"}
+    })))
     c.nav(URL)
     for _ in range(80):
-        if c.ev("!document.querySelector('#app').classList.contains('hidden')"):
+        if c.ev("!!(window.__dictDebug && document.querySelector('#app') "
+                "&& !document.querySelector('#app').classList.contains('hidden'))"):
             break
         time.sleep(.2)
     time.sleep(.4)
 
 
-def reset_store(c):
-    c.nav(BLANK)
-    time.sleep(.4)
-    c.ev("localStorage.setItem(%r,%r)" % (STORE, json.dumps(
-        {"version": 4, "settings": {"onboarded": 1, "last_level": 2}})))
-
-
-def click(c, sel):
+def click(c, sel, wait=.45):
     ok = c.ev("(function(){var e=document.querySelector(%r);if(!e)return 'missing';"
               "e.click();return 'ok';})()" % sel)
-    time.sleep(.5)
+    time.sleep(wait)
     return ok
 
 
-def text(c, sel):
-    return c.ev("(function(){var e=document.querySelector(%r);"
-                "return e?e.textContent.trim():null;})()" % sel)
+def store(c):
+    return c.ev("JSON.parse(localStorage.getItem(%r)||'{}')" % STORE) or {}
 
 
-def has(c, sel):
-    return c.ev("!!document.querySelector(%r)" % sel) is True
+def sheet_text(c):
+    return c.ev("(document.querySelector('#sheet')||{}).textContent||''")
 
 
-def head_of_sheet(c):
-    return c.ev("(function(){var e=document.querySelector('.sheet-word');"
-                "return e?e.childNodes[0].textContent.trim():null;})()")
+def sheet_mean(c):
+    return c.ev("(function(){var a=document.querySelectorAll('#sheet .mean-line');"
+                "return Array.prototype.map.call(a,function(x){return x.textContent;}).join('|');})()")
 
 
-def lines(c):
-    return c.ev("[].map.call(document.querySelectorAll('.sheet-mean .mean-line'),"
-                "function(e){return e.textContent.trim();})") or []
+def sheet_phon(c):
+    return c.ev("(function(){var e=document.querySelector('#sheet .sheet-phon');"
+                "return e?e.textContent:'';})()")
 
 
-def stub(c, ok):
-    c.ev(STUB)
-    c.ev("window.__stubOk=%s" % ("true" if ok else "false"))
+def close_sheet(c):
+    c.ev("(function(){var b=document.querySelector('#backdrop');if(b)b.click();})()")
+    time.sleep(.3)
 
 
-def sc_row(c, key):
-    js = ("new Promise(function(res){var r=indexedDB.open(%r,2);"
-          "r.onsuccess=function(){var db=r.result;"
-          "var rq=db.transaction('sc','readonly').objectStore('sc').get(%r);"
-          "rq.onsuccess=function(){db.close();res(rq.result?rq.result.z:null);};"
-          "rq.onerror=function(){db.close();res('err');};};"
-          "r.onerror=function(){res('open-fail');};})" % (DB, key))
-    return c.ev(js, awaitp=True)
-
-
-def open_first_art(c):
-    click(c, "[data-tab='read']")
-    click(c, '.chip[data-level="2"]')
-    click(c, ".art")
-
-
-def find_rich_word(c):
-    """找一个内置词典里有释义的词(卡片应给出「重译」)。"""
-    for w in c.ev("[].map.call(document.querySelectorAll('.w'),"
-                  "function(e){return e.dataset.w;})")[:40]:
-        if click(c, '.w[data-w="%s"]' % w) != "ok":
-            continue
-        if has(c, "[data-sheet-act='redict']") and not has(c, "[data-sheet-act='undict']"):
-            return w
-        click(c, "#backdrop")
-    return None
-
-
-def words_on_page(c, cap):
-    cand = c.ev("[].map.call(document.querySelectorAll('.w'),"
-                "function(e){return e.dataset.w;})")
-    cand = (cand or [])[:cap]
-    named = [w for w in cand if w[:1].isupper()]
-    rest = sorted([w for w in cand if w[:1].islower()], key=lambda x: -len(x))
-    return named + rest
-
-
-def click_n(c, sel, idx):
-    ok = c.ev("(function(){var e=document.querySelectorAll(%r)[%d];"
-              "if(!e)return 'missing';e.click();return 'ok';})()" % (sel, idx))
-    time.sleep(.55)
-    return ok
-
-
-def click_w(c, w):
-    """带真实坐标的点击:el.click() 的 clientX/Y 是 0,tapSentence 算不出所在句,
-    词性判定就不会出现,置顶断言需要真实 ctx。"""
-    ok = c.ev("(function(){var e=document.querySelector(%r);"
-              "if(!e)return 'missing';"
-              "var r=e.getBoundingClientRect();"
-              "e.dispatchEvent(new MouseEvent('click',{clientX:r.left+r.width/2,"
-              "clientY:r.top+r.height/2,bubbles:true}));return 'ok';})()"
-              % ('.w[data-w="%s"]' % w))
-    time.sleep(.55)
-    return ok
-
-
-def find_bare_word(c):
-    """找内置词典查不到的词(卡片给红字整行)。中考篇词太常见,从四级/高中各取前两篇。"""
-    if has(c, ".reader-body"):
+def ensure_home(c):
+    if c.ev("document.body.classList.contains('reader')"):
         click(c, "#backBtn")
-    for lv in (4, 3):
-        click(c, "[data-tab='read']")
-        click(c, '.chip[data-level="%d"]' % lv)
-        for k in (0, 1):
-            if click_n(c, ".art", k) != "ok":
-                break
-            for w in words_on_page(c, 24):
-                if click(c, '.w[data-w="%s"]' % w) != "ok":
-                    continue
-                if has(c, ".sheet-miss"):
-                    return {"tok": w, "head": (head_of_sheet(c) or w).lower(), "lv": lv}
-                click(c, "#backdrop")
-            click(c, "#backBtn")
-    return {}
+    for _ in range(10):
+        if c.ev("!document.body.classList.contains('reader')"):
+            break
+        time.sleep(.2)
+
+
+def goto_dict(c):
+    ensure_home(c)
+    click(c, ".tab[data-tab=me]")
+    click(c, "[data-act=go-set]")
+    click(c, "[data-act=go-dict]")
+    for _ in range(20):
+        if c.ev("!!document.querySelector('[data-act=dict-download]') "
+                "|| !!document.querySelector('[data-act=dict-use]')"):
+            break
+        time.sleep(.1)
+    return c.ev("(document.querySelector('#view')||{}).textContent||''")
+
+
+def order(c):
+    return c.ev("(function(){return Array.prototype.map.call("
+                "document.querySelectorAll('#view .dp-row'),"
+                "function(x){return x.dataset.src;}).join(',');})()")
+
+
+def open_article(c, stem):
+    ensure_home(c)
+    click(c, ".tab[data-tab=read]")
+    sel = ".art[data-stem=%s]" % stem
+    for _ in range(20):
+        if c.ev("!!document.querySelector(%s)" % json.dumps(sel)):
+            break
+        time.sleep(.1)
+    click(c, sel)
+    for _ in range(30):
+        if c.ev("!!document.querySelector('#view .reader-wrap')"):
+            break
+        time.sleep(.1)
+
+
+def norm_def(s):
+    if not s:
+        return ""
+    parts = s.replace("\n", "|").split("|")
+    out = []
+    for p in parts:
+        for q in p.split(" / "):
+            q = q.strip()
+            if q:
+                out.append(q)
+    return "|".join(out)
 
 
 def main():
     c = CDP()
     try:
-        reset_store(c)
-        print("清遗留覆盖  ", clear_sc_words(c))
+        c.call("Page.addScriptToEvaluateOnNewDocument", source=STUB)
         boot(c)
-        open_first_art(c)
 
-        word = find_rich_word(c)
-        head = (head_of_sheet(c) or "").lower()
-        builtin = lines(c)
-        print("有释义词    ", word, "词头", head, "内置释义", len(builtin), "行")
-        print("重译按钮    ", text(c, "[data-sheet-act='redict']"),
-              "| 还没有恢复", has(c, "[data-sheet-act='undict']") is False)
-
-        # 1) 成功路径:stub 回三份释义(其中一条没词性)
-        stub(c, True)
-        click(c, "[data-sheet-act='redict']")
-        time.sleep(.6)
-        got = lines(c)
-        print("请求次数    ", c.ev("window.__stubHits"), "(要求 1)",
-              "查的词", c.ev("window.__stubLast"))
-        print("重译后释义  ", got)
-        print("词性高亮挑中", has(c, ".mean-line.on") or "本句没判出词性")
-        print("恢复入口    ", text(c, "[data-sheet-act='undict']"),
-              "|", text(c, ".sheet-ov .muted"))
-        print("音标换来源  ", text(c, ".sheet-phon"))
-        time.sleep(.4)
-        raw = sc_row(c, "dw:" + head)
-        print("落盘 sc     ", (raw or "")[:60])
-        click(c, "#backdrop")
-
-        # 2) 重启后仍走覆盖结果
-        boot(c)
-        open_first_art(c)
-        click(c, '.w[data-w="%s"]' % word)
-        print("重启后释义  ", lines(c))
-        print("还有整行提示", has(c, ".sheet-miss") is False)
-
-        # 3) 恢复词典 → 回到内置释义
-        click(c, "[data-sheet-act='undict']")
-        print("恢复后释义  ", lines(c) == builtin, lines(c)[:1])
-        time.sleep(.4)
-        print("覆盖已删    ", sc_row(c, "dw:" + head) is None)
-        click(c, "#backdrop")
-
-        # 4) 失败路径:stub 返 429,腾讯回退也没有桥 → 一行「稍后再试」
-        stub(c, False)
-        click(c, '.w[data-w="%s"]' % word)
-        click(c, "[data-sheet-act='redict']")
-        time.sleep(.8)
-        print("失败提示    ", text(c, ".sheet-ov"), "| 释义没被动", lines(c) == builtin)
-        print("还是发了一次", c.ev("window.__stubHits"))
-        click(c, "#backdrop")
-
-        # 5) 词典没收录的词:红字整行 → 点它走同一个接口
-        bare = find_bare_word(c)
-        if bare.get("tok"):
-            click(c, '.w[data-w="%s"]' % bare["tok"])
-            miss = text(c, ".sheet-miss")
-            col = c.ev("(function(){var e=document.querySelector('.sheet-miss');"
-                       "var s=getComputedStyle(e);return s.color+' / '+s.textAlign;})()")
-            print("缺词整行    ", miss, "颜色", col, "点得动",
-                  has(c, "[data-sheet-act='tr']"))
-            stub(c, True)
-            click(c, "[data-sheet-act='tr']")
-            time.sleep(.6)
-            print("缺词翻译后  ", lines(c), "| 整行已收起", has(c, ".sheet-miss") is False)
-            print("空词性行也在", sum(1 for x in lines(c) if x[:2] not in ("n.", "v.")))
-            time.sleep(.4)
-            print("落盘 sc     ", (sc_row(c, "dw:" + bare["head"]) or "")[:50])
-            click(c, "#backdrop")
-            # 老存档里 1.5.6 只存了一串整词译文,兼容成一条不带词性的释义
-        else:
-            print("缺词整行    ", "(四级/高中都没找到无释义词)")
-
-        # 6) 兼容:1.5.6 的 w:<head> 纯文本缓存
-        if bare.get("tok"):
-            js = ("new Promise(function(res){var r=indexedDB.open(%r,2);"
-                  "r.onsuccess=function(){var db=r.result;"
-                  "var tx=db.transaction('sc','readwrite');"
-                  "tx.objectStore('sc').put({k:%r,z:'旧版整词译文'});"
-                  "tx.objectStore('sc').delete(%r);"
-                  "tx.oncomplete=function(){db.close();res('ok');};};r.onerror=function(){res('e');};})"
-                  % (DB, "w:" + bare["head"], "dw:" + bare["head"]))
-            print("塞旧格式    ", c.ev(js, awaitp=True))
-            boot(c)
-            click(c, "[data-tab='read']")
-            click(c, '.chip[data-level="%d"]' % bare["lv"])
-            click(c, ".art")
-            if click(c, '.w[data-w="%s"]' % bare["tok"]) == "ok":
-                print("旧缓存显示  ", lines(c), "| 无红字整行", has(c, ".sheet-miss") is False)
-            click(c, "#backdrop")
-
-        # 7) C1:标「不会」的词 = 红字 + 红色点状下划线,没有背景
-        click(c, "[data-tab='read']")
-        click(c, '#backBtn')
+        # 打开第二档第一篇,扫描真实词条
+        click(c, ".tab[data-tab=read]")
         click(c, '.chip[data-level="2"]')
-        click(c, ".art")
-        w2 = find_rich_word(c)
-        click(c, "[data-sheet-act='no']")
-        click(c, "#backdrop")
-        time.sleep(.3)
-        style = c.ev("(function(){var e=document.querySelector('.w.no');"
-                     "if(!e)return null;var s=getComputedStyle(e);"
-                     "return [e.dataset.w,s.color,s.backgroundColor,s.textDecorationStyle,"
-                     "s.textDecorationLine,s.textUnderlineOffset,s.textDecorationThickness].join(' | ');})()")
-        print("不会词样式  ", w2, "→", style)
-        plain = c.ev("(function(){var a=document.querySelectorAll('.w'),i;"
-                     "for(i=0;i<a.length;i++){if(a[i].className.indexOf('no')<0"
-                     "&&a[i].className.indexOf('s')<0&&a[i].className.indexOf('hint')<0"
-                     "&&a[i].className.indexOf('learn')<0){var s=getComputedStyle(a[i]);"
-                     "return a[i].dataset.w+' | '+s.color+' | '+s.backgroundColor"
-                     "}}return null;})()")
-        print("普通词不动  ", plain)
-        click(c, "#backdrop")
-        # 8) 单词卡:本句词性命中的释义排到最前(1.6.3),浅色深色各留一张
-        if has(c, ".reader-body"):
-            click(c, "#backBtn")
-        top_info = None
-        for lv in (2, 3, 4):
-            if top_info:
+        stem = c.ev("(function(){var e=document.querySelector('.art');"
+                    "return e?e.dataset.stem:null;})()")
+        click(c, ".art[data-stem=%r]" % stem if stem else ".art")
+        for _ in range(30):
+            if c.ev("!!document.querySelector('#view .reader-wrap')"):
                 break
-            click(c, "[data-tab='read']")
-            click(c, '.chip[data-level="%d"]' % lv)
-            for k in (0, 1, 2):
-                if click_n(c, ".art", k) != "ok":
-                    break
-                for w in words_on_page(c, 40):
-                    if click_w(c, w) != "ok":
-                        continue
-                    if has(c, ".mean-line.on") and len(lines(c)) > 1:
-                        top_info = (
-                            w,
-                            c.ev("document.querySelector('.sheet-mean .mean-line')"
-                                 ".classList.contains('on')"),
-                            c.ev("document.querySelector('.pos-note')"),
-                            lines(c),
-                        )
-                        break
-                    click(c, "#backdrop")
-                if top_info:
-                    # headless 启动时可能就是深色,先明确切到浅色再截
-                    c.call("Emulation.setEmulatedMedia",
-                           features=[{"name": "prefers-color-scheme", "value": "light"}])
-                    time.sleep(.25)
-                    c.shot("word_card_light.png", True)
-                    c.call("Emulation.setEmulatedMedia",
-                           features=[{"name": "prefers-color-scheme", "value": "dark"}])
-                    time.sleep(.25)
-                    c.shot("word_card_dark.png", True)
-                    c.call("Emulation.setEmulatedMedia",
-                           features=[{"name": "prefers-color-scheme", "value": "light"}])
-                    click(c, "#backdrop")
-                    break
-                click(c, "#backBtn")
-        if top_info:
-            print("匹配释义置顶", top_info[0], "| 首条带 on:", top_info[1],
-                  "|", top_info[2], "| 行序", top_info[3])
-        else:
-            print("匹配释义置顶  (这一页没找到带词性匹配的多行词,探针需换页)")
+            time.sleep(.1)
+        chk_true("打开文章", bool(stem) and c.ev("!!document.querySelector('#view .reader-wrap')"), stem)
 
-        c.shot("dict_sheet.png", True)
-        print("errors      ", c.errors[:8])
+        words = json.loads(c.ev(r"""(function(){
+          var out=[],seen={},sp=document.querySelectorAll('#view .w[data-w]');
+          for(var i=0;i<sp.length&&out.length<200;i++){
+            var w=sp[i].dataset.w,k=w.toLowerCase(); if(seen[k])continue; seen[k]=1;
+            try{var d=JSON.parse(window.__dictDebug(w));}catch(e){continue;}
+            if(!/^[a-z]/.test(d.head))continue;
+            out.push({surface:w,head:d.head,has:!!(d.builtin&&d.builtin[1])});
+          } return JSON.stringify(out);
+        })()"""))
+        control = next((x for x in words if x["has"]), None)
+        ecdonly = next((x for x in words if not x["has"]), None)
+        other = next((x for x in words if x["has"] and control and x["head"] != control["head"]), None)
+        chk_true("扫描到词条", bool(control), "control=%s" % (control and control["head"]))
+        # 样本里可能每个词内置都有;没有就造一个内置肯定没有的词,走同一条显示链路。
+        if not ecdonly:
+            ecdonly = {"surface": "zzqtest", "head": "zzqtest", "has": False, "synthetic": True}
+        chk_true("有内置未收录词", bool(ecdonly), "ecdonly=%s" % ecdonly["head"])
+        # 契约:词典只收原形,变形词靠 headOf 归一后再查(exoplanets → exoplanet)。
+        exo = json.loads(c.ev("window.__dictDebug('exoplanets')"))
+        chk_true("变形词归一为原形", exo["head"] == "exoplanet", exo["head"])
+
+        # stub 数据:控制词 / 仅完整词典词。other 故意不放进来,用来验回退内置。
+        data = {control["head"]: ["/ek/", "n. ECDICT控制释义\n释义二\nv. 完整词典动词\n动词二"]}
+        if ecdonly:
+            data[ecdonly["head"]] = ["/only/", "n. 仅完整词典有"]
+        c.ev("window.__stub.data=%s" % json.dumps(data, ensure_ascii=False))
+
+        # 1) 默认 builtin:单词卡与内置词典完全一致
+        dd0 = json.loads(c.ev("window.__dictDebug(%r)" % control["surface"]))
+        c.ev("window.__dictOpen(%r)" % control["surface"])
+        time.sleep(.25)
+        chk("内置默认释义一致", norm_def(sheet_mean(c)), norm_def(dd0["builtin"][1]))
+        chk("内置默认无加载", "正在加载词典" in sheet_text(c), False)
+        close_sheet(c)
+
+        # 2) 安装完整词典 → 默认顺序 ECDICT 在 builtin 前
+        page = goto_dict(c)
+        chk_true("词典页未安装", ("未安装" in page) and ("下载完整词典" in page), page[:40])
+        chk_true("展示真实词条数/包体", ("768,738" in page) and ("15 MB" in page), page[-80:])
+        click(c, "[data-act=dict-download]", .05)
+        chk("下载传真实 SHA", c.ev("((window.__stub.lastArgs||[])[2])||''"), REAL_SHA)
+        dtxt = c.ev("(document.querySelector('#dictText')||{}).textContent||''")
+        chk_true("下载进度", "正在下载" in dtxt, dtxt)
+        time.sleep(.6)
+        page2 = c.ev("(document.querySelector('#view')||{}).textContent||''")
+        chk_true("安装完成显示已安装", "已安装" in page2, page2[:60])
+        chk("优先度默认顺序", order(c), "ecdict,builtin")
+        chk("没有旧默认字段", store(c).get("settings", {}).get("dict_default"), None)
+
+        # 3) 安装后卡片自动用 ECDICT(首次加载提示)
+        open_article(c, stem)
+        loading = c.ev("(function(){window.__dictOpen(%r);"
+                       "return (document.querySelector('#sheet')||{}).textContent||'';})()" % control["surface"])
+        chk_true("首次加载提示", "正在加载词典" in loading, loading[:30])
+        time.sleep(.35)
+        chk("自动用 ECDICT 释义", sheet_mean(c), "n. ECDICT控制释义、释义二；v. 完整词典动词、动词二")
+        chk("释义并成一段", c.ev("document.querySelectorAll('#sheet .mean-line').length"), 1)
+        chk("高亮最多一组", c.ev("document.querySelectorAll('#sheet .mean-on').length"), (0, 1))
+        chk_true("自动用 ECDICT 音标", "ek" in sheet_phon(c), sheet_phon(c))
+        close_sheet(c)
+        c.ev("window.__dictOpen(%r)" % control["surface"])
+        time.sleep(.2)
+        chk("同分片不再加载", "正在加载词典" in sheet_text(c), False)
+        close_sheet(c)
+
+        # 4) ECDICT 有、内置没有;ECDICT 没有回退内置
+        if ecdonly:
+            c.ev("window.__dictOpen(%r)" % ecdonly["surface"])
+            time.sleep(.35)
+            chk_true("仅完整词典词可查", "仅完整词典有" in sheet_mean(c), sheet_mean(c))
+            close_sheet(c)
+        c.ev("window.__dictOpen(%r)" % other["surface"])
+        time.sleep(.35)
+        dd_other = json.loads(c.ev("window.__dictDebug(%r)" % other["surface"]))
+        chk("ECDICT 缺词回退内置", norm_def(sheet_mean(c)), norm_def(dd_other["builtin"][1]))
+        close_sheet(c)
+
+        # 6) 重译覆盖优先于 ECDICT
+        c.ev("window.__dictOpen(%r)" % control["surface"])
+        time.sleep(.25)
+        c.ev("window.__stub.override[%r]=['/ov/','n. 重译覆盖释义']" % control["head"])
+        click(c, "[data-sheet-act=redict]", .5)
+        chk_true("重译覆盖优先", "重译覆盖释义" in sheet_mean(c), sheet_mean(c))
+        close_sheet(c)
+
+        # 7) 难度零变化:切词典前后逐词分级一致(5 个等级)
+        def collect():
+            out = {}
+            ensure_home(c)
+            click(c, ".tab[data-tab=read]")
+            for lv in (1, 2, 3, 4, 5):
+                click(c, '.chip[data-level="%d"]' % lv, .25)
+                s = c.ev("(function(){var e=document.querySelector('.art');"
+                         "return e?e.dataset.stem:null;})()")
+                if not s:
+                    continue
+                out[str(lv)] = (s, json.loads(c.ev("window.__dictCheck(%r)" % s)))
+            return out
+
+        got_ec = collect()
+        # 8) 删除 ECDICT → 优先度只剩 builtin,再收一次难度
+        goto_dict(c)
+        chk("删除前顺序含 ECDICT", order(c), "ecdict,builtin")
+        click(c, "[data-act=dict-del]")
+        time.sleep(.3)
+        chk("删除后顺序只剩内置", order(c), "builtin")
+        page3 = c.ev("(document.querySelector('#view')||{}).textContent||''")
+        chk_true("删除后显示未安装", "未安装" in page3, page3[:60])
+        got_b = collect()
+        chk_true("抽到 5 篇", len(got_b) >= 5, "n=%d" % len(got_b))
+        same = all(got_ec.get(k) == got_b.get(k) for k in got_b)
+        if not same:
+            for k in got_b:
+                if got_ec.get(k) != got_b.get(k):
+                    print("   难度差异 level", k, got_b[k][0])
+        chk_true("难度零变化", same, "levels=%s" % ",".join(sorted(got_b)))
+        open_article(c, stem)
+        # 换一个没被「重译」覆盖过的词,验证删除后仍走内置
+        c.ev("window.__dictOpen(%r)" % other["surface"])
+        time.sleep(.25)
+        chk("删除后查词正常", norm_def(sheet_mean(c)), norm_def(dd_other["builtin"][1]))
+        close_sheet(c)
+
+        # 9) 下载失败:哈希不符 / 目录不可写
+        goto_dict(c)
+        c.ev("window.__stub.force='badhash'")
+        click(c, "[data-act=dict-download]", .3)
+        bt = c.ev("(document.querySelector('#dictText')||{}).textContent||''")
+        chk_true("坏哈希提示", "哈希" in bt, bt)
+        chk_true("坏哈希后未安装",
+                 "未安装" in c.ev("(document.querySelector('#view')||{}).textContent||''"), "")
+        c.ev("window.__stub.force='fail'")
+        click(c, "[data-act=dict-download]", .3)
+        ft = c.ev("(document.querySelector('#dictText')||{}).textContent||''")
+        chk_true("不可写提示", "写入" in ft, ft)
+
+        print("errors", c.errors[:5])
+        print("全部通过" if not fails else "失败:%s" % fails)
     finally:
         c.close()
+        shutil.rmtree(_PROFILE, ignore_errors=True)
 
 
 if __name__ == "__main__":
