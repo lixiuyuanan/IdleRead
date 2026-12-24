@@ -96,7 +96,7 @@
 ## 下载与更新
 
 - 项目主页：https://github.com/lixiuyuanan/IdleRead
-- 发布页：[Releases](../../releases)，下载 `IdleRead-版本号.apk`
+- 发布页：[Releases](https://github.com/lixiuyuanan/IdleRead/releases)，下载 `IdleRead-版本号.apk`
 - 国内镜像（第三方加速源，打不开 GitHub 时用）：把下载链接开头的 `https://github.com` 换成
   `https://g.blfrp.cn/https://github.com`、`https://ghproxy.monkeyray.net/https://github.com`、
   `https://ghgo.de5.net/https://github.com`、`https://ghproxy.imciel.com/https://github.com`
